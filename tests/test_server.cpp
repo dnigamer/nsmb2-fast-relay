@@ -1,0 +1,602 @@
+#include "room_protocol.hpp"
+#include "room_server.hpp"
+#include "test_client.hpp"
+#include "test_util.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using fastrelay::EncodeJoinRequest;
+using fastrelay::EncodeSetGameInfo;
+using fastrelay::EncodeVersionMismatch;
+using fastrelay::JoinRequest;
+using fastrelay::Mac;
+using fastrelay::MessageId;
+using fastrelay::RoomInfo;
+using fastrelay::RoomServer;
+using fastrelay::ServerConfig;
+using fastrelay::ServerStats;
+using fastrelay::u16;
+using fastrelay::u64;
+using fastrelay::u8;
+
+constexpr int kMessageTimeoutMs = 2000;
+constexpr int kNoMessageTimeoutMs = 150;
+
+ServerConfig LoopbackConfig() {
+    ServerConfig config;
+    config.bind_address = "127.0.0.1";
+    config.port = testclient::FreeUdpPort();
+    return config;
+}
+
+bool PollRoomInfo(testclient::TestClient& client, RoomInfo* info,
+                  int timeout_ms = kMessageTimeoutMs) {
+    std::vector<u8> bytes;
+    if (!client.PollExpect(MessageId::IdRoomInformation, &bytes, timeout_ms)) {
+        return false;
+    }
+    return fastrelay::DecodeRoomInformation(bytes.data(), bytes.size(), info);
+}
+
+template <typename Pred>
+bool WaitForStat(RoomServer& server, Pred pred, int timeout_ms = 1000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        if (pred(server.stats())) {
+            return true;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
+class ServerFixture {
+public:
+    explicit ServerFixture(ServerConfig config) : server_(std::move(config)) {
+        started_ = server_.Start(&error_);
+    }
+    ~ServerFixture() { server_.Stop(); }
+
+    ServerFixture(const ServerFixture&) = delete;
+    ServerFixture& operator=(const ServerFixture&) = delete;
+
+    RoomServer& server() { return server_; }
+    bool started() const { return started_; }
+    const std::string& error() const { return error_; }
+
+private:
+    RoomServer server_;
+    std::string error_;
+    bool started_ = false;
+};
+
+void TestJoinSuccessRoomInfoAndMac() {
+    ServerConfig config = LoopbackConfig();
+    config.room_name = "Test Room";
+    config.max_members = 4;
+    const u16 port = config.port;
+    CHECK(port != 0);
+
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+    CHECK(fixture.error().empty());
+    CHECK_EQ(fixture.server().port(), port);
+    CHECK_EQ(fixture.server().stats().joins, u64(0));
+
+    testclient::TestClient alice;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "console-alice"));
+    const Mac alice_mac = alice.assigned_mac();
+    CHECK_EQ(alice_mac[0], u8(0x00));
+    CHECK_EQ(alice_mac[1], u8(0x1F));
+    CHECK_EQ(alice_mac[2], u8(0x32));
+    CHECK(alice_mac != fastrelay::kNoPreferredMac);
+
+    const RoomInfo& info = alice.last_room_info();
+    CHECK_EQ(info.name, "Test Room");
+    CHECK_EQ(info.member_slots, 4u);
+    CHECK_EQ(info.port, port);
+    CHECK_EQ(info.members.size(), std::size_t(1));
+    if (info.members.size() == 1) {
+        CHECK_EQ(info.members[0].nickname, "alice");
+        CHECK(info.members[0].mac == alice_mac);
+        CHECK_EQ(info.members[0].game_name, "");
+        CHECK_EQ(info.members[0].game_id, u64(0));
+    }
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 1; }));
+    CHECK_EQ(fixture.server().stats().leaves, u64(0));
+
+    // A preferred MAC is honored verbatim and announced to the room.
+    testclient::TestClient bob;
+    CHECK(bob.Connect("127.0.0.1", port));
+    const Mac preferred = {0x00, 0x1F, 0x32, 0xAA, 0xBB, 0xCC};
+    CHECK(bob.Join("bobby", "console-bob", "", preferred));
+    CHECK(bob.assigned_mac() == preferred);
+    CHECK(bob.assigned_mac() != alice_mac);
+    CHECK_EQ(bob.last_room_info().members.size(), std::size_t(2));
+
+    RoomInfo alice_sees;
+    CHECK(PollRoomInfo(alice, &alice_sees));
+    CHECK_EQ(alice_sees.members.size(), std::size_t(2));
+    if (alice_sees.members.size() == 2) {
+        CHECK_EQ(alice_sees.members[0].nickname, "alice");
+        CHECK(alice_sees.members[0].mac == alice_mac);
+        CHECK_EQ(alice_sees.members[1].nickname, "bobby");
+        CHECK(alice_sees.members[1].mac == preferred);
+    }
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 2; }));
+}
+
+void TestSetGameInfoBroadcast() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+    CHECK(bob.Connect("127.0.0.1", port));
+    CHECK(bob.Join("bobby", "cid-bob"));
+
+    RoomInfo info;
+    CHECK(PollRoomInfo(alice, &info)); // bob's join announcement
+    CHECK_EQ(info.members.size(), std::size_t(2));
+
+    const std::string game = "New Super Mario Bros. 2";
+    const u64 game_id = 0x000400000007AF00ull;
+    CHECK(alice.Send(EncodeSetGameInfo(game, game_id)));
+
+    RoomInfo alice_view;
+    RoomInfo bob_view;
+    CHECK(PollRoomInfo(alice, &alice_view));
+    CHECK(PollRoomInfo(bob, &bob_view));
+    for (const RoomInfo* view : {&alice_view, &bob_view}) {
+        CHECK_EQ(view->members.size(), std::size_t(2));
+        if (view->members.size() == 2) {
+            CHECK_EQ(view->members[0].nickname, "alice");
+            CHECK_EQ(view->members[0].game_name, game);
+            CHECK_EQ(view->members[0].game_id, game_id);
+            CHECK_EQ(view->members[1].game_name, "");
+            CHECK_EQ(view->members[1].game_id, u64(0));
+        }
+    }
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 2; }));
+    CHECK_EQ(fixture.server().stats().leaves, u64(0));
+}
+
+void TestWrongPassword() {
+    ServerConfig config = LoopbackConfig();
+    config.password = "secret";
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice", "secret"));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 1; }));
+
+    testclient::TestClient wrong;
+    CHECK(wrong.Connect("127.0.0.1", port));
+    CHECK(!wrong.Join("mallory", "cid-mallory", "wrong"));
+    CHECK_EQ(wrong.last_error(), static_cast<u8>(MessageId::IdWrongPassword));
+    CHECK_EQ(wrong.last_error_payload().size(), std::size_t(1));
+    CHECK_EQ(wrong.last_error_payload()[0], static_cast<u8>(MessageId::IdWrongPassword));
+
+    std::vector<u8> extra;
+    CHECK(!alice.PollPacket(&extra, kNoMessageTimeoutMs));
+    CHECK_EQ(fixture.server().stats().joins, u64(1));
+    CHECK_EQ(fixture.server().stats().leaves, u64(0));
+}
+
+void TestVersionMismatch() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient old;
+    CHECK(old.Connect("127.0.0.1", port));
+    CHECK(!old.Join("oldclient", "cid-old", "", fastrelay::kNoPreferredMac, 3));
+    CHECK_EQ(old.last_error(), static_cast<u8>(MessageId::IdVersionMismatch));
+    CHECK(old.last_error_payload() == EncodeVersionMismatch(fastrelay::kNetworkVersion));
+    CHECK_EQ(fixture.server().stats().joins, u64(0));
+
+    testclient::TestClient ok;
+    CHECK(ok.Connect("127.0.0.1", port));
+    CHECK(ok.Join("newclient", "cid-new"));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 1; }));
+}
+
+void TestNicknameRules() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+
+    auto expect_name_collision = [&](const std::string& nick, const std::string& cid) {
+        testclient::TestClient client;
+        CHECK(client.Connect("127.0.0.1", port));
+        CHECK(!client.Join(nick, cid));
+        CHECK_EQ(client.last_error(), static_cast<u8>(MessageId::IdNameCollision));
+    };
+    expect_name_collision("alice", "cid-dup-name");
+    expect_name_collision("abc", "cid-short");
+    expect_name_collision("abcdefghijklmnopqrstu", "cid-long"); // 21 characters
+    expect_name_collision("bad!", "cid-bad-char");
+    expect_name_collision("", "cid-empty");
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 1; }));
+    CHECK_EQ(fixture.server().stats().joins, u64(1));
+
+    // Allowed punctuation, and the exact 4 and 20 character boundaries.
+    testclient::TestClient punct;
+    CHECK(punct.Connect("127.0.0.1", port));
+    CHECK(punct.Join("A b_1", "cid-punct"));
+    testclient::TestClient maxlen;
+    CHECK(maxlen.Connect("127.0.0.1", port));
+    CHECK(maxlen.Join("abcdefghijklmnopqrst", "cid-maxlen"));
+    testclient::TestClient minlen;
+    CHECK(minlen.Connect("127.0.0.1", port));
+    CHECK(minlen.Join("abcd", "cid-minlen"));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 4; }));
+
+    RoomInfo info;
+    for (int i = 0; i < 3; ++i) {
+        CHECK(PollRoomInfo(alice, &info));
+    }
+    CHECK_EQ(info.members.size(), std::size_t(4));
+    std::vector<u8> extra;
+    CHECK(!alice.PollPacket(&extra, kNoMessageTimeoutMs));
+}
+
+void TestDuplicateAndInvalidMac() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    const Mac preferred = {0x00, 0x1F, 0x32, 0x12, 0x34, 0x56};
+    testclient::TestClient alice;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice", "", preferred));
+    CHECK(alice.assigned_mac() == preferred);
+
+    {
+        testclient::TestClient dup;
+        CHECK(dup.Connect("127.0.0.1", port));
+        CHECK(!dup.Join("bobby", "cid-bob", "", preferred));
+        CHECK_EQ(dup.last_error(), static_cast<u8>(MessageId::IdMacCollision));
+    }
+    {
+        testclient::TestClient multicast;
+        CHECK(multicast.Connect("127.0.0.1", port));
+        const Mac invalid = {0x01, 0x00, 0x5E, 0x00, 0x00, 0x01};
+        CHECK(!multicast.Join("carol", "cid-carol", "", invalid));
+        CHECK_EQ(multicast.last_error(), static_cast<u8>(MessageId::IdMacCollision));
+    }
+    {
+        testclient::TestClient zero;
+        CHECK(zero.Connect("127.0.0.1", port));
+        const Mac invalid = {0, 0, 0, 0, 0, 0};
+        CHECK(!zero.Join("dave", "cid-dave", "", invalid));
+        CHECK_EQ(zero.last_error(), static_cast<u8>(MessageId::IdMacCollision));
+    }
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 1; }));
+    CHECK_EQ(fixture.server().stats().joins, u64(1));
+
+    testclient::TestClient generated;
+    CHECK(generated.Connect("127.0.0.1", port));
+    CHECK(generated.Join("erin", "cid-erin"));
+    const Mac gen_mac = generated.assigned_mac();
+    CHECK_EQ(gen_mac[0], u8(0x00));
+    CHECK_EQ(gen_mac[1], u8(0x1F));
+    CHECK_EQ(gen_mac[2], u8(0x32));
+    CHECK(gen_mac != preferred);
+    CHECK(gen_mac != fastrelay::kNoPreferredMac);
+}
+
+void TestDuplicateAndEmptyConsoleId() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "console-1"));
+
+    {
+        testclient::TestClient dup;
+        CHECK(dup.Connect("127.0.0.1", port));
+        CHECK(!dup.Join("bobby", "console-1"));
+        CHECK_EQ(dup.last_error(), static_cast<u8>(MessageId::IdConsoleIdCollision));
+    }
+    {
+        testclient::TestClient empty;
+        CHECK(empty.Connect("127.0.0.1", port));
+        CHECK(!empty.Join("carol", ""));
+        CHECK_EQ(empty.last_error(), static_cast<u8>(MessageId::IdConsoleIdCollision));
+    }
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 1; }));
+    CHECK_EQ(fixture.server().stats().joins, u64(1));
+
+    testclient::TestClient bob;
+    CHECK(bob.Connect("127.0.0.1", port));
+    CHECK(bob.Join("bobby", "console-2"));
+}
+
+void TestFullRoom() {
+    ServerConfig config = LoopbackConfig();
+    config.max_members = 2;
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+    CHECK(bob.Connect("127.0.0.1", port));
+    CHECK(bob.Join("bobby", "cid-bob"));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 2; }));
+    CHECK_EQ(alice.last_room_info().member_slots, 2u);
+
+    RoomInfo info;
+    CHECK(PollRoomInfo(alice, &info));
+    CHECK_EQ(info.members.size(), std::size_t(2));
+
+    testclient::TestClient carol;
+    CHECK(carol.Connect("127.0.0.1", port));
+    CHECK(!carol.Join("carol", "cid-carol"));
+    CHECK_EQ(carol.last_error(), static_cast<u8>(MessageId::IdRoomIsFull));
+    CHECK_EQ(fixture.server().stats().joins, u64(2));
+    std::vector<u8> extra;
+    CHECK(!alice.PollPacket(&extra, kNoMessageTimeoutMs));
+
+    // A slot frees up after a member leaves.
+    bob.Close();
+    RoomInfo after_leave;
+    CHECK(PollRoomInfo(alice, &after_leave));
+    CHECK_EQ(after_leave.members.size(), std::size_t(1));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.leaves == 1; }));
+
+    testclient::TestClient dave;
+    CHECK(dave.Connect("127.0.0.1", port));
+    CHECK(dave.Join("dave", "cid-dave"));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 3; }));
+}
+
+void TestDisconnectRemovesMember() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+    CHECK(bob.Connect("127.0.0.1", port));
+    CHECK(bob.Join("bobby", "cid-bob"));
+
+    RoomInfo info;
+    CHECK(PollRoomInfo(alice, &info));
+    CHECK_EQ(info.members.size(), std::size_t(2));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 2; }));
+
+    bob.Close();
+    CHECK(PollRoomInfo(alice, &info));
+    CHECK_EQ(info.members.size(), std::size_t(1));
+    if (info.members.size() == 1) {
+        CHECK_EQ(info.members[0].nickname, "alice");
+        CHECK(info.members[0].mac == alice.assigned_mac());
+    }
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.leaves == 1; }));
+    CHECK_EQ(fixture.server().stats().joins, u64(2));
+
+    // A peer that never joined disconnecting is not a leave and is not announced.
+    testclient::TestClient lurker;
+    CHECK(lurker.Connect("127.0.0.1", port));
+    lurker.Close();
+    std::vector<u8> extra;
+    CHECK(!alice.PollPacket(&extra, kNoMessageTimeoutMs));
+    CHECK_EQ(fixture.server().stats().leaves, u64(1));
+
+    testclient::TestClient carol;
+    CHECK(carol.Connect("127.0.0.1", port));
+    CHECK(carol.Join("carol", "cid-carol"));
+    CHECK(PollRoomInfo(alice, &info));
+    CHECK_EQ(info.members.size(), std::size_t(2));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 3; }));
+}
+
+void TestStartBindFailure() {
+    const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(fd >= 0);
+    u16 port = 0;
+    if (fd >= 0) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        CHECK(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        sockaddr_in bound{};
+        socklen_t len = sizeof(bound);
+        CHECK(::getsockname(fd, reinterpret_cast<sockaddr*>(&bound), &len) == 0);
+        port = ntohs(bound.sin_port);
+    }
+    CHECK(port != 0);
+
+    ServerConfig config;
+    config.bind_address = "127.0.0.1";
+    config.port = port;
+    RoomServer server(config);
+    std::string error = "stale";
+    CHECK(!server.Start(&error));
+    CHECK(!error.empty());
+
+    if (fd >= 0) {
+        ::close(fd);
+    }
+    error = "stale";
+    CHECK(server.Start(&error));
+    CHECK(error.empty());
+    CHECK_EQ(server.port(), port);
+
+    testclient::TestClient client;
+    CHECK(client.Connect("127.0.0.1", port));
+    CHECK(client.Join("alice", "cid-alice"));
+    server.Stop();
+    server.Stop();
+}
+
+void TestStopStartClean() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    RoomServer server(config);
+    std::string error;
+    CHECK(server.Start(&error));
+    CHECK(error.empty());
+    {
+        std::string again;
+        CHECK(!server.Start(&again));
+        CHECK(!again.empty());
+    }
+
+    testclient::TestClient first;
+    CHECK(first.Connect("127.0.0.1", port));
+    CHECK(first.Join("alice", "cid-alice"));
+    CHECK(WaitForStat(server, [](const ServerStats& s) { return s.joins == 1; }));
+
+    server.Stop();
+    server.Stop(); // idempotent
+    first.Close(); // tolerates an already-stopped server
+
+    error = "stale";
+    CHECK(server.Start(&error));
+    CHECK(error.empty());
+    CHECK_EQ(server.port(), port);
+    CHECK_EQ(server.stats().joins, u64(0));
+    CHECK_EQ(server.stats().leaves, u64(0));
+
+    testclient::TestClient second;
+    CHECK(second.Connect("127.0.0.1", port));
+    CHECK(second.Join("bobby", "cid-bob"));
+    CHECK_EQ(second.last_room_info().members.size(), std::size_t(1));
+    if (!second.last_room_info().members.empty()) {
+        CHECK_EQ(second.last_room_info().members[0].nickname, "bobby");
+    }
+    CHECK(WaitForStat(server, [](const ServerStats& s) { return s.joins == 1; }));
+    server.Stop();
+    second.Close();
+}
+
+void TestMalformedPackets() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient raw;
+    CHECK(raw.Connect("127.0.0.1", port));
+
+    const std::vector<std::vector<u8>> malformed = {
+        {},
+        {static_cast<u8>(MessageId::IdJoinRequest)},
+        {static_cast<u8>(MessageId::IdJoinRequest), 0xFF, 0xFF, 0xFF, 0xFF},
+        {static_cast<u8>(MessageId::IdJoinRequest), 0x00, 0x00, 0x00, 0x09, 'a', 'b'},
+        {static_cast<u8>(MessageId::IdJoinRequest), 0x00, 0x00, 0x00, 0x01, 'a',
+         0x00, 0x00, 0x00, 0x05, 'x', 'y'},
+        {static_cast<u8>(MessageId::IdSetGameInfo)},
+        {static_cast<u8>(MessageId::IdSetGameInfo), 0xFF, 0xFF, 0xFF, 0xFF, 'x'},
+        {static_cast<u8>(MessageId::IdSetGameInfo), 0x00, 0x00, 0x00, 0x04, 'g', 'a', 'm', 'e'},
+        {static_cast<u8>(MessageId::IdWifiPacket)},
+        {static_cast<u8>(MessageId::IdWifiPacket), 0xFF, 0xFF, 0xFF, 0xFF},
+        {0x7F},
+        {0xFF, 0x00, 0x01},
+    };
+    for (const auto& bytes : malformed) {
+        CHECK(raw.Send(bytes));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_EQ(fixture.server().stats().joins, u64(0));
+    CHECK_EQ(fixture.server().stats().leaves, u64(0));
+
+    // Every proper prefix of a valid JoinRequest is ignored too.
+    JoinRequest valid;
+    valid.nickname = "alice";
+    valid.console_id_hash = "cid-alice";
+    const std::vector<u8> encoded = EncodeJoinRequest(valid);
+    testclient::TestClient prefix;
+    CHECK(prefix.Connect("127.0.0.1", port));
+    for (std::size_t n = 0; n < encoded.size(); n += 7) {
+        CHECK(prefix.Send(std::vector<u8>(encoded.begin(), encoded.begin() + n)));
+    }
+    CHECK(prefix.Send(std::vector<u8>(encoded.begin(), encoded.end() - 1)));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK_EQ(fixture.server().stats().joins, u64(0));
+
+    // The server is still healthy and a valid join works.
+    testclient::TestClient alice;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 1; }));
+
+    // Malformed SetGameInfo from a joined member is rejected without corrupting state.
+    const std::vector<u8> game_msg = EncodeSetGameInfo("Game", 0x1234);
+    for (std::size_t n = 0; n < game_msg.size(); ++n) {
+        CHECK(alice.Send(std::vector<u8>(game_msg.begin(), game_msg.begin() + n)));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    std::vector<u8> extra;
+    CHECK(!alice.PollPacket(&extra, kNoMessageTimeoutMs));
+
+    CHECK(alice.Send(EncodeSetGameInfo("NSMB2", 0x000400000007AF00ull)));
+    RoomInfo info;
+    CHECK(PollRoomInfo(alice, &info));
+    CHECK_EQ(info.members.size(), std::size_t(1));
+    if (!info.members.empty()) {
+        CHECK_EQ(info.members[0].game_name, "NSMB2");
+        CHECK_EQ(info.members[0].game_id, u64(0x000400000007AF00ull));
+    }
+    CHECK_EQ(fixture.server().stats().joins, u64(1));
+}
+
+} // namespace
+
+int main() {
+    TestJoinSuccessRoomInfoAndMac();
+    TestSetGameInfoBroadcast();
+    TestWrongPassword();
+    TestVersionMismatch();
+    TestNicknameRules();
+    TestDuplicateAndInvalidMac();
+    TestDuplicateAndEmptyConsoleId();
+    TestFullRoom();
+    TestDisconnectRemovesMember();
+    TestStartBindFailure();
+    TestStopStartClean();
+    TestMalformedPackets();
+    return testutil::Finish();
+}

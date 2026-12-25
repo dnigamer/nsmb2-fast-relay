@@ -15,11 +15,12 @@ ENET_CFLAGS := -O2 -g -I$(ENET_DIR)/include \
 ENET_SRCS := callbacks compress host list packet peer protocol unix
 ENET_OBJS := $(addprefix $(BUILD)/enet/,$(addsuffix .o,$(ENET_SRCS)))
 
-CORE_OBJS := $(BUILD)/src/room_protocol.o
+PROTOCOL_OBJS := $(BUILD)/src/room_protocol.o
+SERVER_OBJS := $(BUILD)/src/room_server.o
 
 .PHONY: all test clean
 
-all: $(ENET_OBJS) $(BUILD)/test_protocol
+all: $(ENET_OBJS) $(BUILD)/test_protocol $(BUILD)/test_server
 
 $(BUILD) $(BUILD)/src $(BUILD)/enet:
 	mkdir -p $@
@@ -30,11 +31,16 @@ $(BUILD)/enet/%.o: $(ENET_DIR)/src/%.c | $(BUILD)/enet
 $(BUILD)/src/%.o: src/%.cpp | $(BUILD)/src
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-$(BUILD)/test_protocol: tests/test_protocol.cpp tests/test_util.hpp $(CORE_OBJS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) tests/test_protocol.cpp $(CORE_OBJS) -o $@
+$(BUILD)/test_protocol: tests/test_protocol.cpp tests/test_util.hpp $(PROTOCOL_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_protocol.cpp $(PROTOCOL_OBJS) -o $@
 
-test: $(BUILD)/test_protocol
+$(BUILD)/test_server: tests/test_server.cpp tests/test_client.hpp tests/test_util.hpp \
+		src/room_server.hpp src/room_protocol.hpp $(PROTOCOL_OBJS) $(SERVER_OBJS) $(ENET_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_server.cpp $(PROTOCOL_OBJS) $(SERVER_OBJS) $(ENET_OBJS) -o $@
+
+test: $(BUILD)/test_protocol $(BUILD)/test_server
 	./$(BUILD)/test_protocol
+	./$(BUILD)/test_server
 
 clean:
 	rm -rf $(BUILD)
