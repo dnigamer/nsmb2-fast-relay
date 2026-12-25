@@ -17,10 +17,11 @@ ENET_OBJS := $(addprefix $(BUILD)/enet/,$(addsuffix .o,$(ENET_SRCS)))
 
 PROTOCOL_OBJS := $(BUILD)/src/room_protocol.o
 SERVER_OBJS := $(BUILD)/src/room_server.o
+OPTIONS_OBJS := $(BUILD)/src/options.o
 
 .PHONY: all test clean
 
-all: $(ENET_OBJS) $(BUILD)/test_protocol $(BUILD)/test_server
+all: $(BUILD)/fast-relay $(BUILD)/test_protocol $(BUILD)/test_server $(BUILD)/test_options
 
 $(BUILD) $(BUILD)/src $(BUILD)/enet:
 	mkdir -p $@
@@ -38,9 +39,18 @@ $(BUILD)/test_server: tests/test_server.cpp tests/test_client.hpp tests/test_uti
 		src/room_server.hpp src/room_protocol.hpp $(PROTOCOL_OBJS) $(SERVER_OBJS) $(ENET_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_server.cpp $(PROTOCOL_OBJS) $(SERVER_OBJS) $(ENET_OBJS) -o $@
 
-test: $(BUILD)/test_protocol $(BUILD)/test_server
+$(BUILD)/test_options: tests/test_options.cpp tests/test_util.hpp src/options.hpp \
+		src/room_server.hpp $(OPTIONS_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) tests/test_options.cpp $(OPTIONS_OBJS) -o $@
+
+$(BUILD)/fast-relay: src/main.cpp src/options.hpp src/room_server.hpp src/room_protocol.hpp \
+		$(OPTIONS_OBJS) $(SERVER_OBJS) $(PROTOCOL_OBJS) $(ENET_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) src/main.cpp $(OPTIONS_OBJS) $(SERVER_OBJS) $(PROTOCOL_OBJS) $(ENET_OBJS) -o $@
+
+test: $(BUILD)/test_protocol $(BUILD)/test_server $(BUILD)/test_options
 	./$(BUILD)/test_protocol
 	./$(BUILD)/test_server
+	./$(BUILD)/test_options
 
 clean:
 	rm -rf $(BUILD)

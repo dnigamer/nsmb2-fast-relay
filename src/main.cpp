@@ -1,0 +1,72 @@
+#include "options.hpp"
+#include "room_server.hpp"
+
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <string>
+#include <thread>
+
+namespace {
+
+volatile std::sig_atomic_t g_stop_requested = 0;
+
+void HandleSignal(int) {
+    g_stop_requested = 1;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    fastrelay::CliOptions options;
+    std::string error;
+    if (!fastrelay::ParseOptions(argc, argv, &options, &error)) {
+        std::fprintf(stderr, "error: %s\n\n%s", error.c_str(), fastrelay::Usage().c_str());
+        return 1;
+    }
+    if (options.help) {
+        std::fputs(fastrelay::Usage().c_str(), stdout);
+        return 0;
+    }
+    if (options.version) {
+        std::printf("%s\n", fastrelay::Version().c_str());
+        return 0;
+    }
+
+    if (std::signal(SIGINT, HandleSignal) == SIG_ERR ||
+        std::signal(SIGTERM, HandleSignal) == SIG_ERR) {
+        std::fprintf(stderr, "error: failed to install signal handlers\n");
+        return 1;
+    }
+
+    fastrelay::RoomServer server(options.config);
+    if (!server.Start(&error)) {
+        std::fprintf(stderr, "error: failed to start server: %s\n", error.c_str());
+        return 1;
+    }
+
+    const fastrelay::ServerConfig& config = options.config;
+    std::printf("fast-relay listening on %s:%u (room \"%s\", slots %u, mode: %s)\n",
+                config.bind_address.c_str(), static_cast<unsigned>(server.port()),
+                config.room_name.c_str(), static_cast<unsigned>(config.max_members),
+                config.reliable_data ? "reliable-data" : "fast");
+    std::fflush(stdout);
+
+    while (!g_stop_requested) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
+    server.Stop();
+    const fastrelay::ServerStats stats = server.stats();
+    std::printf("fast-relay stopped\n");
+    std::printf("stats: joins=%llu leaves=%llu wifi_rx=%llu wifi_fast=%llu "
+                "wifi_reliable=%llu wifi_unknown_dest=%llu\n",
+                static_cast<unsigned long long>(stats.joins),
+                static_cast<unsigned long long>(stats.leaves),
+                static_cast<unsigned long long>(stats.wifi_rx),
+                static_cast<unsigned long long>(stats.wifi_fast),
+                static_cast<unsigned long long>(stats.wifi_reliable),
+                static_cast<unsigned long long>(stats.wifi_unknown_dest));
+    std::fflush(stdout);
+    return 0;
+}
