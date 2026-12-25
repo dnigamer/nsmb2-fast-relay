@@ -236,8 +236,10 @@ void RoomServer::HandlePacket(ENetPeer* peer, const u8* data, std::size_t size) 
         break;
     }
     case MessageId::IdWifiPacket:
+        HandleWifiPacket(*state, data, size);
+        break;
     default:
-        // IdWifiPacket forwarding is added in Task 3; other messages are ignored.
+        // Other messages are ignored.
         break;
     }
 }
@@ -304,6 +306,75 @@ void RoomServer::HandleSetGameInfo(PeerState& state, const std::string& name, u6
     state.game_name = name;
     state.game_id = id;
     BroadcastRoomInfo();
+}
+
+void RoomServer::HandleWifiPacket(PeerState& sender, const u8* data, std::size_t size) {
+    if (!sender.joined) {
+        return; // only joined members may relay game traffic
+    }
+    WifiPacket packet;
+    if (!DecodeWifiPacket(data, size, &packet)) {
+        return; // malformed or truncated: ignore safely
+    }
+    {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        ++stats_.wifi_rx;
+    }
+
+    std::vector<ENetPeer*> recipients;
+    if (IsBroadcast(packet.destination_address)) {
+        for (const PeerState& state : peers_) {
+            if (state.joined && state.peer != sender.peer) {
+                recipients.push_back(state.peer);
+            }
+        }
+    } else {
+        bool found = false;
+        for (const PeerState& state : peers_) {
+            if (!state.joined || state.mac != packet.destination_address) {
+                continue;
+            }
+            found = true;
+            if (state.peer != sender.peer) {
+                recipients.push_back(state.peer);
+            }
+            break;
+        }
+        if (!found) {
+            std::lock_guard<std::mutex> lock(stats_mutex_);
+            ++stats_.wifi_unknown_dest;
+            return;
+        }
+    }
+    if (recipients.empty()) {
+        return; // nobody to forward to (e.g. broadcast alone or self-unicast)
+    }
+
+    const bool fast = !config_.reliable_data && IsFastForward(packet);
+    const enet_uint32 flags =
+        fast ? static_cast<enet_uint32>(ENET_PACKET_FLAG_UNSEQUENCED |
+                                        ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT)
+             : static_cast<enet_uint32>(ENET_PACKET_FLAG_RELIABLE);
+    {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        if (fast) {
+            ++stats_.wifi_fast;
+        } else {
+            ++stats_.wifi_reliable;
+        }
+    }
+    for (ENetPeer* recipient : recipients) {
+        ENetPacket* out = enet_packet_create(data, size, flags);
+        if (out == nullptr) {
+            continue;
+        }
+        if (enet_peer_send(recipient, kChannel, out) != 0) {
+            enet_packet_destroy(out);
+        }
+    }
+    if (host_ != nullptr) {
+        enet_host_flush(host_);
+    }
 }
 
 RoomServer::PeerState* RoomServer::FindPeer(ENetPeer* peer) {

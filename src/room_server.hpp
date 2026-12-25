@@ -65,6 +65,7 @@ private:
     void HandlePacket(_ENetPeer* peer, const u8* data, std::size_t size);
     void HandleJoinRequest(PeerState& state, const JoinRequest& request);
     void HandleSetGameInfo(PeerState& state, const std::string& name, u64 id);
+    void HandleWifiPacket(PeerState& sender, const u8* data, std::size_t size);
 
     PeerState* FindPeer(_ENetPeer* peer);
     std::size_t JoinedCount() const;

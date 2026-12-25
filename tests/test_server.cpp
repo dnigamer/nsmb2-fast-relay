@@ -18,10 +18,13 @@
 
 namespace {
 
+using fastrelay::DecodeWifiPacket;
 using fastrelay::EncodeJoinRequest;
 using fastrelay::EncodeSetGameInfo;
 using fastrelay::EncodeVersionMismatch;
+using fastrelay::EncodeWifiPacket;
 using fastrelay::JoinRequest;
+using fastrelay::kBroadcastMac;
 using fastrelay::Mac;
 using fastrelay::MessageId;
 using fastrelay::RoomInfo;
@@ -31,6 +34,7 @@ using fastrelay::ServerStats;
 using fastrelay::u16;
 using fastrelay::u64;
 using fastrelay::u8;
+using fastrelay::WifiPacket;
 
 constexpr int kMessageTimeoutMs = 2000;
 constexpr int kNoMessageTimeoutMs = 150;
@@ -583,6 +587,389 @@ void TestMalformedPackets() {
     CHECK_EQ(fixture.server().stats().joins, u64(1));
 }
 
+WifiPacket MakeWifiPacket(WifiPacket::Type type, const Mac& transmitter, const Mac& destination,
+                          const std::vector<u8>& data) {
+    WifiPacket packet;
+    packet.type = type;
+    packet.channel = 6;
+    packet.transmitter_address = transmitter;
+    packet.destination_address = destination;
+    packet.data = data;
+    return packet;
+}
+
+std::vector<u8> SecureDataPayload() {
+    return {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x87, 0x6D, 0xDE, 0xAD, 0xBE, 0xEF};
+}
+
+std::vector<u8> EapolPayload() {
+    return {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x88, 0x8E, 0x01, 0x00, 0x00, 0x05};
+}
+
+// Joins alice and bobby and drains the room announcement bobby's join
+// delivered to alice.
+void JoinPair(RoomServer& server, u16 port, testclient::TestClient& alice,
+              testclient::TestClient& bob) {
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+    CHECK(bob.Connect("127.0.0.1", port));
+    CHECK(bob.Join("bobby", "cid-bob"));
+    RoomInfo info;
+    CHECK(PollRoomInfo(alice, &info));
+    CHECK_EQ(info.members.size(), std::size_t(2));
+    CHECK(WaitForStat(server, [](const ServerStats& s) { return s.joins == 2; }));
+}
+
+void TestBroadcastSecureDataFast() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    JoinPair(fixture.server(), port, alice, bob);
+
+    const WifiPacket packet = MakeWifiPacket(WifiPacket::Type::Data, alice.assigned_mac(),
+                                             kBroadcastMac, SecureDataPayload());
+    const std::vector<u8> encoded = EncodeWifiPacket(packet);
+    CHECK(alice.Send(encoded));
+
+    std::vector<u8> received;
+    CHECK(bob.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == encoded);
+    std::vector<u8> echo;
+    CHECK(!alice.PollPacket(&echo, kNoMessageTimeoutMs));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) {
+        return s.wifi_rx == 1 && s.wifi_fast == 1 && s.wifi_reliable == 0;
+    }));
+    const ServerStats stats = fixture.server().stats();
+    CHECK_EQ(stats.wifi_rx, u64(1));
+    CHECK_EQ(stats.wifi_fast, u64(1));
+    CHECK_EQ(stats.wifi_reliable, u64(0));
+    CHECK_EQ(stats.wifi_unknown_dest, u64(0));
+}
+
+void TestBeaconBroadcastFast() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    JoinPair(fixture.server(), port, alice, bob);
+
+    const WifiPacket packet = MakeWifiPacket(WifiPacket::Type::Beacon, alice.assigned_mac(),
+                                             kBroadcastMac, {0x01, 0x02, 0x03, 0x04});
+    const std::vector<u8> encoded = EncodeWifiPacket(packet);
+    CHECK(alice.Send(encoded));
+
+    std::vector<u8> received;
+    CHECK(bob.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == encoded);
+    std::vector<u8> echo;
+    CHECK(!alice.PollPacket(&echo, kNoMessageTimeoutMs));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) {
+        return s.wifi_rx == 1 && s.wifi_fast == 1 && s.wifi_reliable == 0;
+    }));
+    const ServerStats stats = fixture.server().stats();
+    CHECK_EQ(stats.wifi_rx, u64(1));
+    CHECK_EQ(stats.wifi_fast, u64(1));
+    CHECK_EQ(stats.wifi_reliable, u64(0));
+    CHECK_EQ(stats.wifi_unknown_dest, u64(0));
+}
+
+void TestEapolBroadcastReliable() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    JoinPair(fixture.server(), port, alice, bob);
+
+    const WifiPacket packet = MakeWifiPacket(WifiPacket::Type::Data, alice.assigned_mac(),
+                                             kBroadcastMac, EapolPayload());
+    const std::vector<u8> encoded = EncodeWifiPacket(packet);
+    CHECK(alice.Send(encoded));
+
+    std::vector<u8> received;
+    CHECK(bob.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == encoded);
+    std::vector<u8> echo;
+    CHECK(!alice.PollPacket(&echo, kNoMessageTimeoutMs));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) {
+        return s.wifi_rx == 1 && s.wifi_fast == 0 && s.wifi_reliable == 1;
+    }));
+    const ServerStats stats = fixture.server().stats();
+    CHECK_EQ(stats.wifi_rx, u64(1));
+    CHECK_EQ(stats.wifi_fast, u64(0));
+    CHECK_EQ(stats.wifi_reliable, u64(1));
+    CHECK_EQ(stats.wifi_unknown_dest, u64(0));
+}
+
+void TestAuthenticationReliable() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    JoinPair(fixture.server(), port, alice, bob);
+
+    // Even with a SecureData-looking payload, Authentication stays reliable.
+    const WifiPacket packet = MakeWifiPacket(WifiPacket::Type::Authentication, alice.assigned_mac(),
+                                             kBroadcastMac, SecureDataPayload());
+    const std::vector<u8> encoded = EncodeWifiPacket(packet);
+    CHECK(alice.Send(encoded));
+
+    std::vector<u8> received;
+    CHECK(bob.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == encoded);
+    std::vector<u8> echo;
+    CHECK(!alice.PollPacket(&echo, kNoMessageTimeoutMs));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) {
+        return s.wifi_rx == 1 && s.wifi_fast == 0 && s.wifi_reliable == 1;
+    }));
+    const ServerStats stats = fixture.server().stats();
+    CHECK_EQ(stats.wifi_rx, u64(1));
+    CHECK_EQ(stats.wifi_fast, u64(0));
+    CHECK_EQ(stats.wifi_reliable, u64(1));
+    CHECK_EQ(stats.wifi_unknown_dest, u64(0));
+}
+
+void TestUnicastSecureDataReliableToTarget() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    testclient::TestClient carol;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+    CHECK(bob.Connect("127.0.0.1", port));
+    CHECK(bob.Join("bobby", "cid-bob"));
+    CHECK(carol.Connect("127.0.0.1", port));
+    CHECK(carol.Join("carol", "cid-carol"));
+    RoomInfo info;
+    CHECK(PollRoomInfo(alice, &info)); // bobby joined
+    CHECK(PollRoomInfo(alice, &info)); // carol joined
+    CHECK(PollRoomInfo(bob, &info));   // carol joined
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 3; }));
+
+    const WifiPacket packet = MakeWifiPacket(WifiPacket::Type::Data, alice.assigned_mac(),
+                                             bob.assigned_mac(), SecureDataPayload());
+    const std::vector<u8> encoded = EncodeWifiPacket(packet);
+    CHECK(alice.Send(encoded));
+
+    std::vector<u8> received;
+    CHECK(bob.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == encoded);
+    std::vector<u8> extra;
+    CHECK(!carol.PollPacket(&extra, kNoMessageTimeoutMs));
+    CHECK(!alice.PollPacket(&extra, kNoMessageTimeoutMs));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) {
+        return s.wifi_rx == 1 && s.wifi_fast == 0 && s.wifi_reliable == 1;
+    }));
+    const ServerStats stats = fixture.server().stats();
+    CHECK_EQ(stats.wifi_rx, u64(1));
+    CHECK_EQ(stats.wifi_fast, u64(0));
+    CHECK_EQ(stats.wifi_reliable, u64(1));
+    CHECK_EQ(stats.wifi_unknown_dest, u64(0));
+}
+
+void TestUnknownWifiDestination() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    JoinPair(fixture.server(), port, alice, bob);
+
+    const Mac unknown = {0x00, 0x1F, 0x32, 0x99, 0x99, 0x99};
+    const WifiPacket packet = MakeWifiPacket(WifiPacket::Type::Data, alice.assigned_mac(),
+                                             unknown, SecureDataPayload());
+    CHECK(alice.Send(EncodeWifiPacket(packet)));
+
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) {
+        return s.wifi_unknown_dest == 1;
+    }));
+    std::vector<u8> extra;
+    CHECK(!bob.PollPacket(&extra, kNoMessageTimeoutMs));
+    CHECK(!alice.PollPacket(&extra, kNoMessageTimeoutMs));
+    const ServerStats stats = fixture.server().stats();
+    CHECK_EQ(stats.wifi_rx, u64(1));
+    CHECK_EQ(stats.wifi_unknown_dest, u64(1));
+    CHECK_EQ(stats.wifi_fast, u64(0));
+    CHECK_EQ(stats.wifi_reliable, u64(0));
+}
+
+void TestReliableDataConfig() {
+    ServerConfig config = LoopbackConfig();
+    config.reliable_data = true;
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    JoinPair(fixture.server(), port, alice, bob);
+
+    const WifiPacket secure = MakeWifiPacket(WifiPacket::Type::Data, alice.assigned_mac(),
+                                             kBroadcastMac, SecureDataPayload());
+    const std::vector<u8> encoded_secure = EncodeWifiPacket(secure);
+    CHECK(alice.Send(encoded_secure));
+    std::vector<u8> received;
+    CHECK(bob.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == encoded_secure);
+
+    const WifiPacket beacon = MakeWifiPacket(WifiPacket::Type::Beacon, alice.assigned_mac(),
+                                             kBroadcastMac, {0x05, 0x06});
+    const std::vector<u8> encoded_beacon = EncodeWifiPacket(beacon);
+    CHECK(alice.Send(encoded_beacon));
+    CHECK(bob.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == encoded_beacon);
+
+    std::vector<u8> echo;
+    CHECK(!alice.PollPacket(&echo, kNoMessageTimeoutMs));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) {
+        return s.wifi_rx == 2 && s.wifi_fast == 0 && s.wifi_reliable == 2;
+    }));
+    const ServerStats stats = fixture.server().stats();
+    CHECK_EQ(stats.wifi_rx, u64(2));
+    CHECK_EQ(stats.wifi_fast, u64(0));
+    CHECK_EQ(stats.wifi_reliable, u64(2));
+    CHECK_EQ(stats.wifi_unknown_dest, u64(0));
+}
+
+void TestWifiBeforeJoinIgnored() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 1; }));
+
+    testclient::TestClient lurker;
+    CHECK(lurker.Connect("127.0.0.1", port));
+    const WifiPacket packet = MakeWifiPacket(WifiPacket::Type::Data, alice.assigned_mac(),
+                                             kBroadcastMac, SecureDataPayload());
+    CHECK(lurker.Send(EncodeWifiPacket(packet)));
+
+    std::vector<u8> extra;
+    CHECK(!alice.PollPacket(&extra, kNoMessageTimeoutMs));
+    const ServerStats stats = fixture.server().stats();
+    CHECK_EQ(stats.wifi_rx, u64(0));
+    CHECK_EQ(stats.wifi_fast, u64(0));
+    CHECK_EQ(stats.wifi_reliable, u64(0));
+    CHECK_EQ(stats.wifi_unknown_dest, u64(0));
+}
+
+void TestWifiExactBytesPreserved() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    JoinPair(fixture.server(), port, alice, bob);
+
+    const std::vector<u8> payload = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x87, 0x6D,
+                                     0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0xFF, 0x7F, 0x80};
+    WifiPacket packet = MakeWifiPacket(WifiPacket::Type::Data, alice.assigned_mac(),
+                                       kBroadcastMac, payload);
+    packet.channel = 11;
+    const std::vector<u8> encoded = EncodeWifiPacket(packet);
+    CHECK(alice.Send(encoded, false));
+
+    std::vector<u8> received;
+    CHECK(bob.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == encoded);
+    WifiPacket decoded;
+    CHECK(DecodeWifiPacket(received.data(), received.size(), &decoded));
+    CHECK(decoded.type == packet.type);
+    CHECK_EQ(decoded.channel, packet.channel);
+    CHECK(decoded.transmitter_address == packet.transmitter_address);
+    CHECK(decoded.destination_address == packet.destination_address);
+    CHECK(decoded.data == packet.data);
+    CHECK(EncodeWifiPacket(decoded) == encoded);
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) {
+        return s.wifi_rx == 1 && s.wifi_fast == 1 && s.wifi_reliable == 0;
+    }));
+}
+
+void TestMalformedWifiFromJoinedIgnored() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    JoinPair(fixture.server(), port, alice, bob);
+
+    const WifiPacket packet = MakeWifiPacket(WifiPacket::Type::Data, alice.assigned_mac(),
+                                             kBroadcastMac, SecureDataPayload());
+    const std::vector<u8> valid = EncodeWifiPacket(packet);
+
+    std::vector<std::vector<u8>> malformed;
+    malformed.push_back({});
+    malformed.push_back({static_cast<u8>(MessageId::IdWifiPacket)});
+    malformed.push_back({static_cast<u8>(MessageId::IdWifiPacket), 0xFF, 0xFF, 0xFF, 0xFF});
+    for (std::size_t n = 0; n < valid.size(); ++n) {
+        malformed.push_back(std::vector<u8>(valid.begin(), valid.begin() + n));
+    }
+    {
+        std::vector<u8> bad_type = valid;
+        bad_type[1] = 0xFF;
+        malformed.push_back(bad_type);
+    }
+    {
+        std::vector<u8> oversized = valid;
+        oversized[15] = 0xFF;
+        oversized[16] = 0xFF;
+        oversized[17] = 0xFF;
+        oversized[18] = 0xFF;
+        malformed.push_back(oversized);
+    }
+    for (const auto& bytes : malformed) {
+        CHECK(alice.Send(bytes));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    std::vector<u8> extra;
+    CHECK(!bob.PollPacket(&extra, kNoMessageTimeoutMs));
+    const ServerStats after_malformed = fixture.server().stats();
+    CHECK_EQ(after_malformed.wifi_rx, u64(0));
+    CHECK_EQ(after_malformed.wifi_fast, u64(0));
+    CHECK_EQ(after_malformed.wifi_reliable, u64(0));
+    CHECK_EQ(after_malformed.wifi_unknown_dest, u64(0));
+
+    // The server is still healthy and forwards a valid packet afterwards.
+    CHECK(alice.Send(valid));
+    std::vector<u8> received;
+    CHECK(bob.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == valid);
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) {
+        return s.wifi_rx == 1 && s.wifi_fast == 1 && s.wifi_reliable == 0;
+    }));
+    const ServerStats stats = fixture.server().stats();
+    CHECK_EQ(stats.wifi_rx, u64(1));
+    CHECK_EQ(stats.wifi_fast, u64(1));
+    CHECK_EQ(stats.wifi_reliable, u64(0));
+    CHECK_EQ(stats.wifi_unknown_dest, u64(0));
+}
+
 } // namespace
 
 int main() {
@@ -598,5 +985,15 @@ int main() {
     TestStartBindFailure();
     TestStopStartClean();
     TestMalformedPackets();
+    TestBroadcastSecureDataFast();
+    TestBeaconBroadcastFast();
+    TestEapolBroadcastReliable();
+    TestAuthenticationReliable();
+    TestUnicastSecureDataReliableToTarget();
+    TestUnknownWifiDestination();
+    TestReliableDataConfig();
+    TestWifiBeforeJoinIgnored();
+    TestWifiExactBytesPreserved();
+    TestMalformedWifiFromJoinedIgnored();
     return testutil::Finish();
 }
