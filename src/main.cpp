@@ -32,6 +32,12 @@ int main(int argc, char** argv) {
         std::printf("%s\n", fastrelay::Version().c_str());
         return 0;
     }
+    if (!options.password_file.empty()) {
+        if (!fastrelay::ReadPasswordFile(options.password_file, &options.config.password, &error)) {
+            std::fprintf(stderr, "error: %s\n", error.c_str());
+            return 1;
+        }
+    }
 
     if (std::signal(SIGINT, HandleSignal) == SIG_ERR ||
         std::signal(SIGTERM, HandleSignal) == SIG_ERR) {

@@ -1,5 +1,7 @@
 #include "options.hpp"
 
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <utility>
 
@@ -44,6 +46,8 @@ bool ParseOptions(int argc, char** argv, CliOptions* out, std::string* error) {
     }
 
     CliOptions parsed;
+    bool password_set = false;
+    bool password_file_set = false;
     for (int i = 1; i < argc; ++i) {
         if (argv == nullptr || argv[i] == nullptr) {
             SetError(error, "invalid argument list");
@@ -80,6 +84,16 @@ bool ParseOptions(int argc, char** argv, CliOptions* out, std::string* error) {
             if (!take_value(&parsed.config.password)) {
                 return false;
             }
+            password_set = true;
+        } else if (arg == "--password-file") {
+            if (!take_value(&parsed.password_file)) {
+                return false;
+            }
+            if (parsed.password_file.empty()) {
+                SetError(error, "invalid value for --password-file: empty path");
+                return false;
+            }
+            password_file_set = true;
         } else if (arg == "--name") {
             if (!take_value(&parsed.config.room_name)) {
                 return false;
@@ -113,7 +127,45 @@ bool ParseOptions(int argc, char** argv, CliOptions* out, std::string* error) {
         }
     }
 
+    if (password_set && password_file_set) {
+        SetError(error, "use only one of --password and --password-file");
+        return false;
+    }
+
     *out = std::move(parsed);
+    return true;
+}
+
+bool ReadPasswordFile(const std::string& path, std::string* password, std::string* error) {
+    if (error != nullptr) {
+        error->clear();
+    }
+    if (password == nullptr) {
+        SetError(error, "internal error: missing password output");
+        return false;
+    }
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        SetError(error, "cannot open password file: " + path);
+        return false;
+    }
+    std::string data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    if (!file.good() && !file.eof()) {
+        SetError(error, "cannot read password file: " + path);
+        return false;
+    }
+    if (data.size() > 4096) {
+        SetError(error, "password file is too large (max 4096 bytes): " + path);
+        return false;
+    }
+    if (data.find('\0') != std::string::npos) {
+        SetError(error, "password file contains a NUL byte: " + path);
+        return false;
+    }
+    while (!data.empty() && (data.back() == '\n' || data.back() == '\r')) {
+        data.pop_back();
+    }
+    *password = std::move(data);
     return true;
 }
 
@@ -128,6 +180,8 @@ std::string Usage() {
            "  --bind ADDR        UDP address to listen on (default: 0.0.0.0)\n"
            "  --port N           UDP port, 1..65535 (default: 24872)\n"
            "  --password STR     Room password (default: none)\n"
+           "  --password-file PATH  Read room password from a file (max 4096 bytes,\n"
+           "                        trailing CR/LF stripped; exclusive with --password)\n"
            "  --name STR         Room name (default: NSMB2 Fast Relay)\n"
            "  --slots N          Maximum members, 2..16 (default: 8)\n"
            "  --reliable-data    Forward game data reliably (A/B baseline)\n"

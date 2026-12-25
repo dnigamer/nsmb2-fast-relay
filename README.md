@@ -53,7 +53,7 @@ and consoles.
 ./build/fast-relay --help
 ./build/fast-relay --version
 ./build/fast-relay --bind 0.0.0.0 --port 24872 \
-  --name "NSMB2 Fast Relay" --password secret --slots 2 --verbose
+  --name "NSMB2 Fast Relay" --password-file /path/to/room-password --slots 2 --verbose
 ```
 
 Options:
@@ -62,7 +62,8 @@ Options:
 |---|---|---|
 | `--bind ADDR` | UDP address to listen on | `0.0.0.0` |
 | `--port N` | UDP port, 1..65535 | `24872` |
-| `--password STR` | Room password | empty (none) |
+| `--password STR` | Room password (visible in process arguments) | empty (none) |
+| `--password-file PATH` | Read room password from a file (max 4096 bytes, trailing CR/LF stripped; exclusive with `--password`) | |
 | `--name STR` | Room name | `NSMB2 Fast Relay` |
 | `--slots N` | Maximum room members, 2..16 | `8` |
 | `--reliable-data` | Forward all game data reliably (A/B baseline) | off (fast mode) |
@@ -97,15 +98,35 @@ and any cloud security group, for example:
 sudo ufw allow 24872/udp
 ```
 
-Then run the binary directly, or build and run the container image:
+Keep the password in a mode-600 file instead of on the command line, so it is
+not visible in `ps`:
+
+```sh
+install -d -m 700 ~/.config/fast-relay
+printf '%s\n' 'secret' > ~/.config/fast-relay/password
+chmod 600 ~/.config/fast-relay/password
+```
+
+Then run the binary directly, or build and run the container image (the image
+runs as a non-root user; mount the password file read-only and run with the
+host UID so it can read the 600 file):
 
 ```sh
 docker build -t nsmb2-fast-relay .
 docker run -d --name fast-relay --restart unless-stopped \
+  --user "$(id -u):$(id -g)" \
+  --read-only --cap-drop=ALL --security-opt no-new-privileges:true \
+  --memory=64m --pids-limit=64 --cpus=0.5 \
   -p 24872:24872/udp \
+  -v "$HOME/.config/fast-relay/password:/run/secrets/room-password:ro" \
   nsmb2-fast-relay \
-  --name "NSMB2 Fast Relay" --password secret --slots 2
+  --name "NSMB2 Fast Relay" --password-file /run/secrets/room-password --slots 2
 ```
+
+The Makefile builds with stack protector, `_FORTIFY_SOURCE=2`, PIE, RELRO and
+`BIND_NOW`. The relay itself has no file-write, shell or outbound-network code;
+keeping the room password out of argv, limiting the container and using a
+strong password are the main operational precautions.
 
 Use `--verbose` while verifying connectivity; leave it off for normal play.
 Clients must be able to reach the VPS's public IP on UDP `24872`; there is no

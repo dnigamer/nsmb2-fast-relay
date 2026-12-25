@@ -9,12 +9,16 @@ namespace fastrelay {
 
 struct CliOptions {
     ServerConfig config;
+    std::string password_file;
     bool help = false;
     bool version = false;
 };
 
 // Parses argv[1..argc). Returns false and sets *error on invalid input.
 bool ParseOptions(int argc, char** argv, CliOptions* out, std::string* error);
+
+// Reads the room password from a file (one trailing CR/LF stripped, max 4096 bytes).
+bool ReadPasswordFile(const std::string& path, std::string* password, std::string* error);
 
 // Returns the help/usage text listing all supported options.
 std::string Usage();

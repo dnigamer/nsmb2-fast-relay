@@ -1,7 +1,10 @@
 #include "options.hpp"
 #include "test_util.hpp"
 
+#include <cstdio>
+#include <fstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -77,6 +80,71 @@ void TestPasswordOption() {
     CHECK(Parse({"--password", ""}, &options, &error));
     CHECK(error.empty());
     CHECK_EQ(options.config.password, std::string(""));
+}
+
+void TestPasswordFileOption() {
+    CliOptions options;
+    std::string error;
+    CHECK(Parse({"--password-file", "/tmp/room-pass"}, &options, &error));
+    CHECK(error.empty());
+    CHECK_EQ(options.password_file, std::string("/tmp/room-pass"));
+    CHECK_EQ(options.config.password, std::string(""));
+
+    CHECK(!Parse({"--password", "pw", "--password-file", "/tmp/room-pass"}, &options, &error));
+    CHECK(error.find("password") != std::string::npos);
+    CHECK(!Parse({"--password-file", "/tmp/room-pass", "--password", "pw"}, &options, &error));
+    CHECK(error.find("password") != std::string::npos);
+    CHECK(!Parse({"--password-file", ""}, &options, &error));
+    CHECK(!error.empty());
+}
+
+std::string WriteTempPasswordFile(const std::string& contents, bool* ok) {
+    char path[] = "/tmp/fast-relay-pass-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        *ok = false;
+        return {};
+    }
+    close(fd);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    out.close();
+    *ok = out.good();
+    return std::string(path);
+}
+
+void TestReadPasswordFile() {
+    bool ok = false;
+    std::string path = WriteTempPasswordFile("s3cret\n", &ok);
+    CHECK(ok);
+    std::string password;
+    std::string error = "stale";
+    CHECK(fastrelay::ReadPasswordFile(path, &password, &error));
+    CHECK(error.empty());
+    CHECK_EQ(password, std::string("s3cret"));
+    std::remove(path.c_str());
+
+    path = WriteTempPasswordFile("line\r\n", &ok);
+    CHECK(ok);
+    CHECK(fastrelay::ReadPasswordFile(path, &password, &error));
+    CHECK_EQ(password, std::string("line"));
+    std::remove(path.c_str());
+
+    path = WriteTempPasswordFile("", &ok);
+    CHECK(ok);
+    CHECK(fastrelay::ReadPasswordFile(path, &password, &error));
+    CHECK_EQ(password, std::string(""));
+    std::remove(path.c_str());
+
+    CHECK(!fastrelay::ReadPasswordFile("/tmp/does-not-exist-fast-relay", &password, &error));
+    CHECK(!error.empty());
+
+    std::string huge(4097, 'x');
+    path = WriteTempPasswordFile(huge, &ok);
+    CHECK(ok);
+    CHECK(!fastrelay::ReadPasswordFile(path, &password, &error));
+    CHECK(error.find("too large") != std::string::npos);
+    std::remove(path.c_str());
 }
 
 void TestNameOption() {
@@ -213,8 +281,8 @@ void TestUnknownOptions() {
 void TestUsage() {
     const std::string usage = Usage();
     CHECK(usage.find("Usage") != std::string::npos);
-    const char* required[] = {"--bind",   "--port", "--password", "--name", "--slots",
-                              "--reliable-data", "--verbose", "--help", "--version"};
+    const char* required[] = {"--bind",   "--port", "--password", "--password-file", "--name",
+                              "--slots", "--reliable-data", "--verbose", "--help", "--version"};
     for (const char* token : required) {
         CHECK(usage.find(token) != std::string::npos);
     }
@@ -234,6 +302,8 @@ int main() {
     TestBindOption();
     TestPortOption();
     TestPasswordOption();
+    TestPasswordFileOption();
+    TestReadPasswordFile();
     TestNameOption();
     TestSlotsOption();
     TestCombinedOptions();
