@@ -2,6 +2,7 @@
 
 #include <enet/enet.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -11,10 +12,16 @@ namespace fastrelay {
 
 namespace {
 
-constexpr std::size_t kMaxPeers = 16;
+constexpr std::size_t kMinHostPeers = 32;
+constexpr std::size_t kExtraPeerSlots = 8;
+constexpr std::size_t kHostMaxPacketSize = 64 * 1024;
+constexpr std::size_t kHostMaxWaitingData = 192 * 1024;
 constexpr std::size_t kChannelCount = 1;
 constexpr enet_uint8 kChannel = 0;
 constexpr enet_uint32 kServiceTimeoutMs = 5;
+constexpr int kCloseRoomFlushTimeoutMs = 200;
+constexpr std::size_t kMaxGameNameBytes = 255;
+constexpr std::size_t kMaxConsoleIdHashBytes = 128;
 
 bool IsValidNickname(const std::string& nickname) {
     // Equivalent to ^[ a-zA-Z0-9._-]{4,20}$ over ASCII bytes.
@@ -80,7 +87,11 @@ bool RoomServer::Start(std::string* error) {
         return false;
     }
     address.port = config_.port;
-    ENetHost* host = enet_host_create(&address, kMaxPeers, kChannelCount, 0, 0);
+    const std::size_t peer_count = std::min<std::size_t>(
+        ENET_PROTOCOL_MAXIMUM_PEER_ID,
+        std::max<std::size_t>(kMinHostPeers,
+                              static_cast<std::size_t>(config_.max_members) + kExtraPeerSlots));
+    ENetHost* host = enet_host_create(&address, peer_count, kChannelCount, 0, 0);
     if (host == nullptr) {
         enet_deinitialize();
         if (error != nullptr) {
@@ -89,12 +100,22 @@ bool RoomServer::Start(std::string* error) {
         }
         return false;
     }
+    // Bound untrusted UDP allocations: same 64 KiB packet and 192 KiB
+    // waiting-data limits the 3DS Link client uses.
+    host->maximumPacketSize = kHostMaxPacketSize;
+    host->maximumWaitingData = kHostMaxWaitingData;
 
     host_ = host;
     port_.store(host_->address.port);
     {
         std::lock_guard<std::mutex> lock(stats_mutex_);
         stats_ = ServerStats{};
+#ifdef FASTRELAY_TESTING
+        test_diagnostics_ = TestDiagnostics{};
+        test_diagnostics_.host_peer_count = host->peerCount;
+        test_diagnostics_.max_packet_size = host->maximumPacketSize;
+        test_diagnostics_.max_waiting_data = host->maximumWaitingData;
+#endif
     }
     peers_.clear();
     mac_counter_ = 0;
@@ -139,37 +160,129 @@ ServerStats RoomServer::stats() const {
     return stats_;
 }
 
+std::string FormatStats(const ServerStats& stats) {
+    char buffer[256];
+    std::snprintf(buffer, sizeof(buffer),
+                  "joins=%llu leaves=%llu wifi_rx=%llu wifi_fast=%llu "
+                  "wifi_reliable=%llu wifi_unknown_dest=%llu",
+                  static_cast<unsigned long long>(stats.joins),
+                  static_cast<unsigned long long>(stats.leaves),
+                  static_cast<unsigned long long>(stats.wifi_rx),
+                  static_cast<unsigned long long>(stats.wifi_fast),
+                  static_cast<unsigned long long>(stats.wifi_reliable),
+                  static_cast<unsigned long long>(stats.wifi_unknown_dest));
+    return std::string(buffer);
+}
+
+bool PeriodicStatsDue(std::chrono::steady_clock::time_point last,
+                      std::chrono::steady_clock::time_point now,
+                      std::chrono::milliseconds interval) {
+    if (interval.count() <= 0 || now < last) {
+        return false;
+    }
+    return now - last >= interval;
+}
+
+#ifdef FASTRELAY_TESTING
+RoomServer::TestDiagnostics RoomServer::test_diagnostics() const {
+    std::lock_guard<std::mutex> lock(stats_mutex_);
+    return test_diagnostics_;
+}
+
+void RoomServer::SetUnjoinedTimeoutForTest(std::chrono::milliseconds timeout) {
+    unjoined_timeout_ = timeout;
+}
+#endif
+
 void RoomServer::Loop() {
     while (!stop_.load()) {
         ENetEvent event;
         const int rc = enet_host_service(host_, &event, kServiceTimeoutMs);
         if (rc < 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            continue;
-        }
-        if (rc == 0) {
-            continue;
-        }
-        switch (event.type) {
-        case ENET_EVENT_TYPE_CONNECT:
-            HandleConnect(event.peer);
-            break;
-        case ENET_EVENT_TYPE_DISCONNECT:
-            HandleDisconnect(event.peer);
-            break;
-        case ENET_EVENT_TYPE_RECEIVE:
-            if (event.packet != nullptr) {
-                HandlePacket(event.peer, event.packet->data, event.packet->dataLength);
-                enet_packet_destroy(event.packet);
+        } else if (rc > 0) {
+            switch (event.type) {
+            case ENET_EVENT_TYPE_CONNECT:
+                HandleConnect(event.peer);
+                break;
+            case ENET_EVENT_TYPE_DISCONNECT:
+                HandleDisconnect(event.peer);
+                break;
+            case ENET_EVENT_TYPE_RECEIVE:
+                if (event.packet != nullptr) {
+                    HandlePacket(event.peer, event.packet->data, event.packet->dataLength);
+                    enet_packet_destroy(event.packet);
+                }
+                break;
+            default:
+                break;
             }
-            break;
-        default:
-            break;
+        }
+        SweepExpiredUnjoinedPeers();
+    }
+    SendCloseRoomAndFlush();
+}
+
+void RoomServer::SweepExpiredUnjoinedPeers() {
+    const auto now = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < peers_.size();) {
+        PeerState& state = peers_[i];
+        if (!state.joined && now - state.connected_at >= unjoined_timeout_) {
+            ENetPeer* peer = state.peer;
+            peers_.erase(peers_.begin() + static_cast<std::ptrdiff_t>(i));
+            if (peer != nullptr) {
+                enet_peer_disconnect_now(peer, 0);
+            }
+            if (config_.verbose) {
+                std::fprintf(stderr, "room: unjoined peer timed out\n");
+            }
+            continue;
+        }
+        ++i;
+    }
+}
+
+void RoomServer::SendCloseRoomAndFlush() {
+    if (host_ == nullptr) {
+        return;
+    }
+    const std::vector<u8> close = EncodeCloseRoom();
+    bool has_joined = false;
+    for (const PeerState& state : peers_) {
+        if (state.joined) {
+            SendBytes(state.peer, close, true);
+            has_joined = true;
         }
     }
-    if (host_ != nullptr) {
-        enet_host_flush(host_);
+    enet_host_flush(host_);
+    if (!has_joined) {
+        return;
     }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(kCloseRoomFlushTimeoutMs);
+    while (std::chrono::steady_clock::now() < deadline) {
+        bool pending = false;
+        for (const PeerState& state : peers_) {
+            if (state.joined && state.peer != nullptr &&
+                state.peer->state == ENET_PEER_STATE_CONNECTED &&
+                enet_peer_has_outgoing_commands(state.peer)) {
+                pending = true;
+                break;
+            }
+        }
+        if (!pending) {
+            break;
+        }
+        ENetEvent event;
+        const int rc = enet_host_service(host_, &event, 5);
+        if (rc < 0) {
+            break;
+        }
+        if (rc > 0 && event.type == ENET_EVENT_TYPE_RECEIVE && event.packet != nullptr) {
+            enet_packet_destroy(event.packet);
+        }
+    }
+    enet_host_flush(host_);
 }
 
 void RoomServer::HandleConnect(ENetPeer* peer) {
@@ -177,8 +290,18 @@ void RoomServer::HandleConnect(ENetPeer* peer) {
     // throttle drop unreliable frames.
     enet_peer_throttle_configure(peer, ENET_PEER_PACKET_THROTTLE_INTERVAL,
                                  ENET_PEER_PACKET_THROTTLE_SCALE, 0);
+#ifdef FASTRELAY_TESTING
+    {
+        std::lock_guard<std::mutex> lock(stats_mutex_);
+        test_diagnostics_.peer_throttle_valid = true;
+        test_diagnostics_.throttle_interval = peer->packetThrottleInterval;
+        test_diagnostics_.throttle_acceleration = peer->packetThrottleAcceleration;
+        test_diagnostics_.throttle_deceleration = peer->packetThrottleDeceleration;
+    }
+#endif
     PeerState state;
     state.peer = peer;
+    state.connected_at = std::chrono::steady_clock::now();
     peers_.push_back(std::move(state));
     if (config_.verbose) {
         std::fprintf(stderr, "room: peer connected\n");
@@ -275,7 +398,9 @@ void RoomServer::HandleJoinRequest(PeerState& state, const JoinRequest& request)
         }
         assigned_mac = request.preferred_mac;
     }
-    if (request.console_id_hash.empty() || ConsoleIdInUse(request.console_id_hash)) {
+    if (request.console_id_hash.empty() ||
+        request.console_id_hash.size() > kMaxConsoleIdHashBytes ||
+        ConsoleIdInUse(request.console_id_hash)) {
         SendSimple(state.peer, MessageId::IdConsoleIdCollision);
         return;
     }
@@ -302,6 +427,9 @@ void RoomServer::HandleJoinRequest(PeerState& state, const JoinRequest& request)
 void RoomServer::HandleSetGameInfo(PeerState& state, const std::string& name, u64 id) {
     if (!state.joined) {
         return;
+    }
+    if (name.size() > kMaxGameNameBytes) {
+        return; // reject oversized title names (3DS Link maximum is 255 bytes)
     }
     state.game_name = name;
     state.game_id = id;

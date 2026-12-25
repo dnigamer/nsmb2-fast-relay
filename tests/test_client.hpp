@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -146,6 +147,45 @@ public:
     }
 
     bool connected() const { return connected_; }
+
+    // Raises/changes this client's ENet host limits (defaults are 32 MiB).
+    void SetHostLimits(std::size_t max_packet_size, std::size_t max_waiting_data) {
+        if (host_ != nullptr) {
+            host_->maximumPacketSize = max_packet_size;
+            host_->maximumWaitingData = max_waiting_data;
+        }
+    }
+
+    // Services the client until ENet reports that the server disconnected it.
+    bool WaitDisconnect(int timeout_ms) {
+        if (host_ == nullptr) {
+            return false;
+        }
+        const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+        for (;;) {
+            const int remaining = RemainingMs(deadline);
+            ENetEvent event;
+            const int rc = enet_host_service(
+                host_, &event, static_cast<enet_uint32>(remaining > 0 ? remaining : 0));
+            if (rc < 0) {
+                return false;
+            }
+            if (rc > 0) {
+                if (event.type == ENET_EVENT_TYPE_RECEIVE) {
+                    enet_packet_destroy(event.packet);
+                    continue;
+                }
+                if (event.type == ENET_EVENT_TYPE_DISCONNECT) {
+                    connected_ = false;
+                    peer_ = nullptr;
+                    return true;
+                }
+            }
+            if (Clock::now() >= deadline) {
+                return false;
+            }
+        }
+    }
 
     bool Send(const std::vector<fastrelay::u8>& data, bool reliable = true) {
         if (host_ == nullptr || peer_ == nullptr || !connected_) {

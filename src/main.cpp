@@ -52,21 +52,24 @@ int main(int argc, char** argv) {
                 config.reliable_data ? "reliable-data" : "fast");
     std::fflush(stdout);
 
+    const auto stats_interval = std::chrono::milliseconds(10000);
+    auto last_stats_print = std::chrono::steady_clock::now();
     while (!g_stop_requested) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        if (config.verbose) {
+            const auto now = std::chrono::steady_clock::now();
+            if (fastrelay::PeriodicStatsDue(last_stats_print, now, stats_interval)) {
+                std::printf("stats: %s\n", fastrelay::FormatStats(server.stats()).c_str());
+                std::fflush(stdout);
+                last_stats_print = now;
+            }
+        }
     }
 
     server.Stop();
     const fastrelay::ServerStats stats = server.stats();
     std::printf("fast-relay stopped\n");
-    std::printf("stats: joins=%llu leaves=%llu wifi_rx=%llu wifi_fast=%llu "
-                "wifi_reliable=%llu wifi_unknown_dest=%llu\n",
-                static_cast<unsigned long long>(stats.joins),
-                static_cast<unsigned long long>(stats.leaves),
-                static_cast<unsigned long long>(stats.wifi_rx),
-                static_cast<unsigned long long>(stats.wifi_fast),
-                static_cast<unsigned long long>(stats.wifi_reliable),
-                static_cast<unsigned long long>(stats.wifi_unknown_dest));
+    std::printf("stats: %s\n", fastrelay::FormatStats(stats).c_str());
     std::fflush(stdout);
     return 0;
 }

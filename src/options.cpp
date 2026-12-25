@@ -131,7 +131,7 @@ std::string Usage() {
            "  --name STR         Room name (default: NSMB2 Fast Relay)\n"
            "  --slots N          Maximum members, 2..16 (default: 8)\n"
            "  --reliable-data    Forward game data reliably (A/B baseline)\n"
-           "  --verbose          Log connection, join and leave events\n"
+           "  --verbose          Log connection, join and leave events, and stats every 10 s\n"
            "  --help             Show this help and exit\n"
            "  --version          Show version and exit\n";
 }

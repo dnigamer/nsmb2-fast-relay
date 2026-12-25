@@ -8,9 +8,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
@@ -32,6 +34,7 @@ using fastrelay::RoomServer;
 using fastrelay::ServerConfig;
 using fastrelay::ServerStats;
 using fastrelay::u16;
+using fastrelay::u32;
 using fastrelay::u64;
 using fastrelay::u8;
 using fastrelay::WifiPacket;
@@ -909,6 +912,334 @@ void TestWifiExactBytesPreserved() {
     }));
 }
 
+void TestHostRejectsOversizedPacket() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    // The client allows packets larger than the server's 64 KiB limit, so
+    // ENet fragments and sends this >64 KiB join request; the server must
+    // reject it at the transport limit without crashing or joining.
+    testclient::TestClient oversized;
+    CHECK(oversized.Connect("127.0.0.1", port));
+    oversized.SetHostLimits(2 * 1024 * 1024, 2 * 1024 * 1024);
+
+    JoinRequest request;
+    request.nickname = "alice";
+    request.console_id_hash = "cid-alice";
+    request.token.assign(70 * 1024, 'x');
+    const std::vector<u8> encoded = EncodeJoinRequest(request);
+    CHECK(encoded.size() > 64 * 1024);
+    CHECK(oversized.Send(encoded));
+
+    std::vector<u8> response;
+    CHECK(!oversized.PollExpect(MessageId::IdJoinSuccess, &response, 300));
+    CHECK_EQ(fixture.server().stats().joins, u64(0));
+
+    // The server is still healthy and accepts a normal join.
+    testclient::TestClient alice;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 1; }));
+    oversized.Close();
+}
+
+void TestRoomFullWithSlots16AndLurkers() {
+    ServerConfig config = LoopbackConfig();
+    config.max_members = 16;
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    std::vector<std::unique_ptr<testclient::TestClient>> members;
+    for (int i = 0; i < 16; ++i) {
+        auto client = std::make_unique<testclient::TestClient>();
+        CHECK(client->Connect("127.0.0.1", port, 1000));
+        const std::string suffix = (i < 10 ? "0" : "") + std::to_string(i);
+        CHECK(client->Join("user" + suffix, "cid-" + suffix, "", fastrelay::kNoPreferredMac,
+                           fastrelay::kNetworkVersion, 1000));
+        members.push_back(std::move(client));
+    }
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 16; }));
+
+    // Connected peers that never join must not steal the peer slots needed to
+    // tell an overflow client that the room is full.
+    std::vector<std::unique_ptr<testclient::TestClient>> lurkers;
+    for (int i = 0; i < 4; ++i) {
+        auto lurker = std::make_unique<testclient::TestClient>();
+        CHECK(lurker->Connect("127.0.0.1", port, 1000));
+        lurkers.push_back(std::move(lurker));
+    }
+
+    testclient::TestClient overflow;
+    CHECK(overflow.Connect("127.0.0.1", port, 1000));
+    CHECK(!overflow.Join("overflow", "cid-overflow", "", fastrelay::kNoPreferredMac,
+                         fastrelay::kNetworkVersion, 1000));
+    CHECK_EQ(overflow.last_error(), static_cast<u8>(MessageId::IdRoomIsFull));
+    CHECK_EQ(fixture.server().stats().joins, u64(16));
+}
+
+void TestConsoleIdHashCap() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    const std::string max_hash(128, 'a');
+    testclient::TestClient alice;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", max_hash));
+
+    testclient::TestClient oversized;
+    CHECK(oversized.Connect("127.0.0.1", port));
+    const std::string oversized_hash(129, 'b');
+    CHECK(!oversized.Join("bobby", oversized_hash));
+    CHECK_EQ(oversized.last_error(), static_cast<u8>(MessageId::IdConsoleIdCollision));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 1; }));
+    CHECK_EQ(fixture.server().stats().joins, u64(1));
+
+    testclient::TestClient bob;
+    CHECK(bob.Connect("127.0.0.1", port));
+    CHECK(bob.Join("bobby", std::string(128, 'c')));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 2; }));
+}
+
+void TestGameNameCap() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+
+    CHECK(alice.Send(EncodeSetGameInfo("NSMB2", 1)));
+    RoomInfo info;
+    CHECK(PollRoomInfo(alice, &info));
+    CHECK_EQ(info.members.size(), std::size_t(1));
+    if (info.members.size() == 1) {
+        CHECK_EQ(info.members[0].game_name, std::string("NSMB2"));
+        CHECK_EQ(info.members[0].game_id, u64(1));
+    }
+
+    // Over 255 bytes is rejected without changing state or broadcasting.
+    const std::string oversized(256, 'x');
+    CHECK(alice.Send(EncodeSetGameInfo(oversized, 2)));
+    std::vector<u8> extra;
+    CHECK(!alice.PollPacket(&extra, kNoMessageTimeoutMs));
+
+    // Exactly 255 bytes is accepted.
+    const std::string max_name(255, 'y');
+    CHECK(alice.Send(EncodeSetGameInfo(max_name, 3)));
+    CHECK(PollRoomInfo(alice, &info));
+    CHECK_EQ(info.members.size(), std::size_t(1));
+    if (info.members.size() == 1) {
+        CHECK_EQ(info.members[0].game_name, max_name);
+        CHECK_EQ(info.members[0].game_id, u64(3));
+    }
+}
+
+void TestThreeMemberBroadcastStats() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    testclient::TestClient carol;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+    CHECK(bob.Connect("127.0.0.1", port));
+    CHECK(bob.Join("bobby", "cid-bob"));
+    CHECK(carol.Connect("127.0.0.1", port));
+    CHECK(carol.Join("carol", "cid-carol"));
+    RoomInfo info;
+    CHECK(PollRoomInfo(alice, &info)); // bobby joined
+    CHECK(PollRoomInfo(alice, &info)); // carol joined
+    CHECK(PollRoomInfo(bob, &info));   // carol joined
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) { return s.joins == 3; }));
+
+    // One fast broadcast is counted once, not once per recipient.
+    const WifiPacket fast = MakeWifiPacket(WifiPacket::Type::Data, alice.assigned_mac(),
+                                           kBroadcastMac, SecureDataPayload());
+    const std::vector<u8> fast_encoded = EncodeWifiPacket(fast);
+    CHECK(alice.Send(fast_encoded));
+    std::vector<u8> received;
+    CHECK(bob.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == fast_encoded);
+    CHECK(carol.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == fast_encoded);
+    std::vector<u8> extra;
+    CHECK(!alice.PollPacket(&extra, kNoMessageTimeoutMs));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) {
+        return s.wifi_rx == 1 && s.wifi_fast == 1 && s.wifi_reliable == 0;
+    }));
+    ServerStats stats = fixture.server().stats();
+    CHECK_EQ(stats.wifi_rx, u64(1));
+    CHECK_EQ(stats.wifi_fast, u64(1));
+    CHECK_EQ(stats.wifi_reliable, u64(0));
+
+    // One reliable broadcast is also counted once for two recipients.
+    const WifiPacket reliable = MakeWifiPacket(WifiPacket::Type::Data, alice.assigned_mac(),
+                                               kBroadcastMac, EapolPayload());
+    const std::vector<u8> reliable_encoded = EncodeWifiPacket(reliable);
+    CHECK(alice.Send(reliable_encoded));
+    CHECK(bob.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == reliable_encoded);
+    CHECK(carol.PollExpect(MessageId::IdWifiPacket, &received, kMessageTimeoutMs));
+    CHECK(received == reliable_encoded);
+    CHECK(!alice.PollPacket(&extra, kNoMessageTimeoutMs));
+    CHECK(WaitForStat(fixture.server(), [](const ServerStats& s) {
+        return s.wifi_rx == 2 && s.wifi_fast == 1 && s.wifi_reliable == 1;
+    }));
+    stats = fixture.server().stats();
+    CHECK_EQ(stats.wifi_rx, u64(2));
+    CHECK_EQ(stats.wifi_fast, u64(1));
+    CHECK_EQ(stats.wifi_reliable, u64(1));
+}
+
+void TestStopSendsCloseRoom() {
+    ServerConfig config = LoopbackConfig();
+    const u16 port = config.port;
+    RoomServer server(config);
+    std::string error;
+    CHECK(server.Start(&error));
+    CHECK(error.empty());
+
+    testclient::TestClient alice;
+    testclient::TestClient bob;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+    CHECK(bob.Connect("127.0.0.1", port));
+    CHECK(bob.Join("bobby", "cid-bob"));
+    RoomInfo info;
+    CHECK(PollRoomInfo(alice, &info)); // bobby joined
+    CHECK(WaitForStat(server, [](const ServerStats& s) { return s.joins == 2; }));
+
+    // Service both clients while Stop() runs, as real clients do, so they
+    // receive and acknowledge IdCloseRoom before the server disconnects them.
+    std::thread stopper([&server] { server.Stop(); });
+    std::vector<u8> alice_packet;
+    std::vector<u8> bob_packet;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline &&
+           (alice_packet.empty() || bob_packet.empty())) {
+        if (alice_packet.empty()) {
+            std::vector<u8> packet;
+            if (alice.PollPacket(&packet, 5) && !packet.empty() &&
+                packet[0] == static_cast<u8>(MessageId::IdCloseRoom)) {
+                alice_packet = std::move(packet);
+            }
+        }
+        if (bob_packet.empty()) {
+            std::vector<u8> packet;
+            if (bob.PollPacket(&packet, 5) && !packet.empty() &&
+                packet[0] == static_cast<u8>(MessageId::IdCloseRoom)) {
+                bob_packet = std::move(packet);
+            }
+        }
+    }
+    stopper.join();
+
+    const std::vector<u8> close = fastrelay::EncodeCloseRoom();
+    CHECK(!alice_packet.empty());
+    CHECK(alice_packet == close);
+    CHECK(!bob_packet.empty());
+    CHECK(bob_packet == close);
+
+    alice.Close();
+    bob.Close();
+}
+
+void TestPeerThrottleAndHostLimits() {
+    ServerConfig config = LoopbackConfig();
+    config.max_members = 4;
+    const u16 port = config.port;
+    ServerFixture fixture(config);
+    CHECK(fixture.started());
+
+    testclient::TestClient client;
+    CHECK(client.Connect("127.0.0.1", port));
+
+    std::vector<u8> ignored;
+    CHECK(!client.PollPacket(&ignored, 20));
+    RoomServer::TestDiagnostics diag;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(1000);
+    for (;;) {
+        diag = fixture.server().test_diagnostics();
+        if (diag.peer_throttle_valid || std::chrono::steady_clock::now() >= deadline) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(diag.peer_throttle_valid);
+    CHECK_EQ(diag.throttle_interval, u32(ENET_PEER_PACKET_THROTTLE_INTERVAL));
+    CHECK_EQ(diag.throttle_acceleration, u32(ENET_PEER_PACKET_THROTTLE_SCALE));
+    CHECK_EQ(diag.throttle_deceleration, u32(0));
+    CHECK_EQ(diag.max_packet_size, std::size_t(64 * 1024));
+    CHECK_EQ(diag.max_waiting_data, std::size_t(192 * 1024));
+    CHECK_EQ(diag.host_peer_count, std::size_t(32));
+}
+
+void TestUnjoinedPeerTimesOut() {
+    ServerConfig config = LoopbackConfig();
+    config.max_members = 2;
+    const u16 port = config.port;
+    RoomServer server(config);
+    server.SetUnjoinedTimeoutForTest(std::chrono::milliseconds(100));
+    std::string error;
+    CHECK(server.Start(&error));
+    CHECK(error.empty());
+
+    testclient::TestClient lurker;
+    CHECK(lurker.Connect("127.0.0.1", port));
+    CHECK(lurker.WaitDisconnect(1500));
+
+    // A joined member is not affected by the unjoined-peer timeout.
+    testclient::TestClient alice;
+    CHECK(alice.Connect("127.0.0.1", port));
+    CHECK(alice.Join("alice", "cid-alice"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    CHECK(alice.Send(EncodeSetGameInfo("NSMB2", 123)));
+    RoomInfo info;
+    CHECK(PollRoomInfo(alice, &info));
+    CHECK_EQ(info.members.size(), std::size_t(1));
+    if (info.members.size() == 1) {
+        CHECK_EQ(info.members[0].game_name, std::string("NSMB2"));
+        CHECK_EQ(info.members[0].game_id, u64(123));
+    }
+
+    alice.Close();
+    server.Stop();
+}
+
+void TestFormatStatsAndPeriodicDue() {
+    ServerStats stats;
+    stats.joins = 2;
+    stats.leaves = 1;
+    stats.wifi_rx = 10;
+    stats.wifi_fast = 7;
+    stats.wifi_reliable = 2;
+    stats.wifi_unknown_dest = 1;
+    CHECK_EQ(fastrelay::FormatStats(stats),
+             std::string("joins=2 leaves=1 wifi_rx=10 wifi_fast=7 wifi_reliable=2 "
+                         "wifi_unknown_dest=1"));
+
+    const auto t0 = std::chrono::steady_clock::time_point(std::chrono::seconds(100));
+    const auto interval = std::chrono::milliseconds(10000);
+    CHECK(!fastrelay::PeriodicStatsDue(t0, t0, interval));
+    CHECK(!fastrelay::PeriodicStatsDue(t0, t0 + std::chrono::milliseconds(9999), interval));
+    CHECK(fastrelay::PeriodicStatsDue(t0, t0 + std::chrono::milliseconds(10000), interval));
+    CHECK(fastrelay::PeriodicStatsDue(t0, t0 + std::chrono::milliseconds(10001), interval));
+    CHECK(!fastrelay::PeriodicStatsDue(t0, t0 - std::chrono::milliseconds(1), interval));
+    CHECK(!fastrelay::PeriodicStatsDue(t0, t0 + std::chrono::seconds(1),
+                                       std::chrono::milliseconds(0)));
+}
+
 void TestMalformedWifiFromJoinedIgnored() {
     ServerConfig config = LoopbackConfig();
     const u16 port = config.port;
@@ -995,5 +1326,14 @@ int main() {
     TestWifiBeforeJoinIgnored();
     TestWifiExactBytesPreserved();
     TestMalformedWifiFromJoinedIgnored();
+    TestHostRejectsOversizedPacket();
+    TestRoomFullWithSlots16AndLurkers();
+    TestConsoleIdHashCap();
+    TestGameNameCap();
+    TestThreeMemberBroadcastStats();
+    TestStopSendsCloseRoom();
+    TestPeerThrottleAndHostLimits();
+    TestUnjoinedPeerTimesOut();
+    TestFormatStatsAndPeriodicDue();
     return testutil::Finish();
 }

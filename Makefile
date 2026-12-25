@@ -17,6 +17,7 @@ ENET_OBJS := $(addprefix $(BUILD)/enet/,$(addsuffix .o,$(ENET_SRCS)))
 
 PROTOCOL_OBJS := $(BUILD)/src/room_protocol.o
 SERVER_OBJS := $(BUILD)/src/room_server.o
+SERVER_TEST_OBJS := $(BUILD)/src/room_server_test.o
 OPTIONS_OBJS := $(BUILD)/src/options.o
 
 .PHONY: all test clean
@@ -32,12 +33,15 @@ $(BUILD)/enet/%.o: $(ENET_DIR)/src/%.c | $(BUILD)/enet
 $(BUILD)/src/%.o: src/%.cpp | $(BUILD)/src
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(BUILD)/src/room_server_test.o: src/room_server.cpp src/room_server.hpp | $(BUILD)/src
+	$(CXX) $(CXXFLAGS) -DFASTRELAY_TESTING -c src/room_server.cpp -o $@
+
 $(BUILD)/test_protocol: tests/test_protocol.cpp tests/test_util.hpp $(PROTOCOL_OBJS) | $(BUILD)
 	$(CXX) $(CXXFLAGS) tests/test_protocol.cpp $(PROTOCOL_OBJS) -o $@
 
 $(BUILD)/test_server: tests/test_server.cpp tests/test_client.hpp tests/test_util.hpp \
-		src/room_server.hpp src/room_protocol.hpp $(PROTOCOL_OBJS) $(SERVER_OBJS) $(ENET_OBJS) | $(BUILD)
-	$(CXX) $(CXXFLAGS) tests/test_server.cpp $(PROTOCOL_OBJS) $(SERVER_OBJS) $(ENET_OBJS) -o $@
+		src/room_server.hpp src/room_protocol.hpp $(PROTOCOL_OBJS) $(SERVER_TEST_OBJS) $(ENET_OBJS) | $(BUILD)
+	$(CXX) $(CXXFLAGS) -DFASTRELAY_TESTING tests/test_server.cpp $(PROTOCOL_OBJS) $(SERVER_TEST_OBJS) $(ENET_OBJS) -o $@
 
 $(BUILD)/test_options: tests/test_options.cpp tests/test_util.hpp src/options.hpp \
 		src/room_server.hpp $(OPTIONS_OBJS) | $(BUILD)

@@ -66,14 +66,27 @@ Options:
 | `--name STR` | Room name | `NSMB2 Fast Relay` |
 | `--slots N` | Maximum room members, 2..16 | `8` |
 | `--reliable-data` | Forward all game data reliably (A/B baseline) | off (fast mode) |
-| `--verbose` | Log connection, join and leave events | off |
+| `--verbose` | Log connection, join and leave events and print stats every 10 s | off |
 | `--help` | Print usage and exit | |
 | `--version` | Print version and exit | |
 
 On startup the server prints the bound address, actual port, room name, slot
-count and mode (`fast` or `reliable-data`). On `SIGINT` or `SIGTERM` it stops
-cleanly and prints a final stats line (joins, leaves, Wi-Fi frames received,
-fast/reliable forwarded frames, unknown destinations).
+count and mode (`fast` or `reliable-data`). With `--verbose` it prints a stats
+line every 10 seconds while running. On `SIGINT` or `SIGTERM` it sends
+`IdCloseRoom` reliably to joined members, stops cleanly and prints a final stats
+line.
+
+Stats fields:
+
+- `joins` / `leaves`: successful joins and joined-member disconnects.
+- `wifi_rx`: valid `IdWifiPacket` frames received from joined members
+  (includes frames with no recipients and unknown-destination unicasts).
+- `wifi_fast` / `wifi_reliable`: frames forwarded on the fast (unreliable) or
+  reliable path, counted **once per received frame**, not per recipient copy.
+  Frames with no recipients and unknown-destination unicasts are counted in
+  `wifi_rx` only.
+- `wifi_unknown_dest`: unicast frames addressed to a MAC that is not a joined
+  member (not forwarded).
 
 ## Deploying on a VPS
 
